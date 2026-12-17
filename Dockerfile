@@ -1,102 +1,78 @@
-FROM balenalib/armv7hf-debian-python:3.6-bullseye AS builder
+FROM debian:trixie AS builder
 
-# Debian bullseye has moved to archive.debian.org
-RUN sed -i -e 's|http://deb.debian.org/debian-security|http://archive.debian.org/debian-security|g' \
-        -e 's|http://security.debian.org/debian-security|http://archive.debian.org/debian-security|g' \
-        -e 's|http://deb.debian.org/debian|http://archive.debian.org/debian|g' \
-        -e '/bullseye-updates/d' \
-        /etc/apt/sources.list $(ls /etc/apt/sources.list.d/*.list 2>/dev/null) \
-    && echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99archive
-
-ENV LIBCEC_VERSION=6.0.2 P8_PLATFORM_VERSION=2.1.0.1
-
-# ADD https://github.com/Pulse-Eight/libcec/archive/libcec-${LIBCEC_VERSION}.tar.gz https://github.com/Pulse-Eight/platform/archive/p8-platform-${P8_PLATFORM_VERSION}.tar.gz /root/
-
-ADD https://github.com/Pulse-Eight/platform/archive/p8-platform-${P8_PLATFORM_VERSION}.tar.gz /root/
+ENV P8_PLATFORM_VERSION=2.1.0.1 \
+    DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get -y update \
-    && apt-get -y install cmake libudev-dev libxrandr-dev swig build-essential libxrandr2 liblircclient-dev \
-    && rm -rf /var/cache/apk/*
-# Userland
-RUN curl -L https://api.github.com/repos/raspberrypi/userland/tarball | tar xvz \
+    && apt-get -y install --no-install-recommends \
+        build-essential cmake git ca-certificates curl \
+        libudev-dev swig python3-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Raspberry Pi userland (legacy firmware CEC API used by libcec's RPi adapter).
+# Built directly instead of ./buildme, which picks a cross toolchain when
+# uname is not armv7l. GCC 14 turns some old C idioms in it into errors.
+RUN curl -L https://api.github.com/repos/raspberrypi/userland/tarball | tar xz \
     && cd raspberrypi-userland* \
-    && ./buildme
+    && mkdir build && cd build \
+    && cmake -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+        -DCMAKE_C_FLAGS="-Wno-error=implicit-function-declaration -Wno-error=incompatible-pointer-types -Wno-error=int-conversion" \
+        .. \
+    && make -j4 \
+    && make install \
+    && cd / && rm -rf raspberrypi-userland*
+
 # P8 platform
+ADD https://github.com/Pulse-Eight/platform/archive/p8-platform-${P8_PLATFORM_VERSION}.tar.gz /root/
 RUN cd /root \
-    && tar xvzf p8-platform-${P8_PLATFORM_VERSION}.tar.gz && rm p8-platform-*.tar.gz && mv platform* platform \
+    && tar xzf p8-platform-${P8_PLATFORM_VERSION}.tar.gz && rm p8-platform-*.tar.gz && mv platform* platform \
     && mkdir platform/build \
     && cd platform/build \
-    && cmake -DCMAKE_INSTALL_PREFIX:PATH=/usr .. \
+    && cmake -DCMAKE_INSTALL_PREFIX:PATH=/usr -DCMAKE_POLICY_VERSION_MINIMUM=3.5 .. \
     && make \
     && make install
 
 # To allow partial caching during rebuild
-ENV LIBCEC_BUILD=11
+ENV LIBCEC_BUILD=13
 
 # HDMI-ARC specific support library
-RUN apt-get -y update \
-    && apt-get -y install git \
-    && cd /root \
-    && git clone https://github.com/iasmanis/libcec.git \
-    && cd libcec \
-    && git checkout hdmi-arc \
-    && git pull \
-    && git archive --format=tar.gz -o /root/libcec.tar.gz HEAD \
-    && git log --pretty=format:'%h : %s' --graph > /root/LIBCEC-CHANGELOG \
-    && rm -rf /root/libcec \
-    && apt-get -y purge git
-
-# Libcec
 RUN cd /root \
-    && export PYTHON_LIBDIR=$(python -c 'from distutils import sysconfig; print(sysconfig.get_config_var("LIBDIR"))') \
-    && export PYTHON_LDLIBRARY=$(python -c 'from distutils import sysconfig; print(sysconfig.get_config_var("LDLIBRARY"))') \
-    && export PYTHON_LIBRARY="${PYTHON_LIBDIR}/${PYTHON_LDLIBRARY}" \
-    && export PYTHON_INCLUDE_DIR=$(python -c 'from distutils import sysconfig; print(sysconfig.get_python_inc())') \
-    && echo "PYTHON_LIBDIR = $PYTHON_LIBDIR" \
-    && echo "PYTHON_LDLIBRARY = $PYTHON_LDLIBRARY" \
-    && echo "PYTHON_LIBRARY = $PYTHON_LIBRARY" \
-    && echo "PYTHON_INCLUDE_DIR = $PYTHON_INCLUDE_DIR" \
-    && mkdir libcec && cd libcec && tar -xvzf ../libcec.tar.gz && cd .. && rm libcec.tar.gz \
-    && mkdir libcec/build \
-    && cd libcec/build \
+    && git clone -b hdmi-arc https://github.com/iasmanis/libcec.git \
+    && cd libcec \
+    && git log --pretty=format:'%h : %s' --graph > /root/LIBCEC-CHANGELOG \
+    && mkdir build \
+    && cd build \
     && cmake -DCMAKE_INSTALL_PREFIX:PATH=/usr \
-    -DRPI_INCLUDE_DIR=/opt/vc/include \
-    -DRPI_LIB_DIR=/opt/vc/lib \
-    -DPYTHON_LIBRARY="${PYTHON_LIBRARY}" \
-    -DPYTHON_INCLUDE_DIR="${PYTHON_INCLUDE_DIR}" \
-    .. \
+        -DRPI_INCLUDE_DIR=/opt/vc/include \
+        -DRPI_LIB_DIR=/opt/vc/lib \
+        -DPYTHON_LIBRARY="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") + "/" + sysconfig.get_config_var("LDLIBRARY"))')" \
+        -DPYTHON_INCLUDE_DIR="$(python3 -c 'import sysconfig; print(sysconfig.get_path("include"))')" \
+        .. \
     && make -j4 \
-    && make install DESTDIR=/opt/libcec
+    && make install DESTDIR=/opt/libcec \
+    # Debian's python3 looks in /usr/lib/python3/dist-packages, not the
+    # versioned dir libcec installs to
+    && mkdir -p /opt/libcec/usr/lib/python3/dist-packages \
+    && mv /opt/libcec/usr/lib/python3.*/dist-packages/* /opt/libcec/usr/lib/python3/dist-packages/ \
+    && rm -rf /opt/libcec/usr/lib/python3.* /root/libcec
 
-COPY ./assets/requirements.txt /app/
 
-RUN cd /app \
-    && pip install --no-cache-dir -r requirements.txt
-
-
-FROM balenalib/armv7hf-debian-python:3.6-bullseye-run
-
-# Debian bullseye has moved to archive.debian.org
-RUN sed -i -e 's|http://deb.debian.org/debian-security|http://archive.debian.org/debian-security|g' \
-        -e 's|http://security.debian.org/debian-security|http://archive.debian.org/debian-security|g' \
-        -e 's|http://deb.debian.org/debian|http://archive.debian.org/debian|g' \
-        -e '/bullseye-updates/d' \
-        /etc/apt/sources.list $(ls /etc/apt/sources.list.d/*.list 2>/dev/null) \
-    && echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99archive
+FROM debian:trixie-slim
 
 RUN apt-get -y update \
-    && apt-get -y install bash libxrandr2 liblircclient-dev \
-    && rm -rf /var/cache/apk/*
+    && apt-get -y install --no-install-recommends \
+        python3 libpython3.13 python3-paho-mqtt libudev1 \
+    && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /usr/local/lib/python3.6/site-packages /usr/local/lib/python3.6/site-packages
 COPY --from=builder /opt/vc/lib /usr/lib/arm-linux-gnueabihf/
 COPY --from=builder /opt/libcec /
 COPY --from=builder /root/LIBCEC-CHANGELOG /root/LIBCEC-CHANGELOG
 
+RUN ldconfig && python3 -c 'import cec; print("libcec python module OK")'
+
 WORKDIR /app
 
 COPY ./assets /app
-
-ENV PYTHONPATH=${PYTHONPATH}/usr/lib/python3.6/dist-packages
 
 CMD ["python3", "-u", "bridge.py" ]

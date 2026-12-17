@@ -9,6 +9,8 @@ import re
 import configparser as ConfigParser
 import threading
 import os
+import functools
+import traceback
 
 # Default configuration
 config = {
@@ -27,10 +29,10 @@ config = {
 }
 
 
-def mqtt_on_connect(client, userdata, flags, rc):
+def mqtt_on_connect(client, userdata, flags, reason_code, properties):
     """@type client: paho.mqtt.client """
 
-    print("MQTT: connection returned result: "+str(rc))
+    print("MQTT: connection returned result: " + str(reason_code))
 
     # Subscribe to CEC commands
     if int(config['cec']['enabled']) == 1:
@@ -87,9 +89,32 @@ def mqtt_on_message(client, userdata, message):
 
 
 def mqtt_send(topic, value, retain=False):
+    if mqtt_client is None:
+        # CEC reports arrive while the adapter is opened, before MQTT is set up
+        print("MQTT: not set up yet, dropping %s = %s" % (topic, value))
+        return
     mqtt_client.publish(topic, value, retain=retain)
 
 
+def cec_callback(func):
+    """Never let an exception escape into libcec.
+
+    libcec's python glue does not clear an exception raised by a callback.
+    On Python 3.13 that leaves every later callback (key presses, commands,
+    logs) failing silently, so the bridge stops publishing anything.
+    """
+    @functools.wraps(func)
+    def wrapper(*args):
+        try:
+            return func(*args)
+        except Exception:
+            print("ERROR: exception in CEC callback %s:" % func.__name__)
+            traceback.print_exc()
+            return 0
+    return wrapper
+
+
+@cec_callback
 def cec_on_keypress(key, duration):
     print("CEC_KEYPRESS: " + str(key) + ", " + str(duration))
 
@@ -100,6 +125,7 @@ def cec_on_keypress(key, duration):
     return 0
 
 
+@cec_callback
 def cec_command_callback(cmd):
     print("CEC_RX: " + str(cmd))
 
@@ -127,10 +153,12 @@ def cec_command_callback(cmd):
     return 0
 
 
+@cec_callback
 def cec_alert_callback(alert, param):
     print("CEC_ALERT: " + str(alert) + ", " + str(param))
 
 
+@cec_callback
 def cec_on_message(level, time, message):
     if level == cec.CEC_LOG_ERROR:
         print("CEC_LOG_ERROR: %s" % message)
@@ -315,7 +343,8 @@ try:
 
     ### Setup MQTT ###
     print("Initialising MQTT...")
-    mqtt_client = mqtt.Client("cec-mqtt-bridge")
+    mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                              "cec-mqtt-bridge")
 
     mqtt_client.on_connect = mqtt_on_connect
     mqtt_client.on_message = mqtt_on_message
