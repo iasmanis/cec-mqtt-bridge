@@ -1,5 +1,13 @@
 FROM balenalib/armv7hf-debian-python:3.6-bullseye AS builder
 
+# Debian bullseye has moved to archive.debian.org
+RUN sed -i -e 's|http://deb.debian.org/debian-security|http://archive.debian.org/debian-security|g' \
+        -e 's|http://security.debian.org/debian-security|http://archive.debian.org/debian-security|g' \
+        -e 's|http://deb.debian.org/debian|http://archive.debian.org/debian|g' \
+        -e '/bullseye-updates/d' \
+        /etc/apt/sources.list $(ls /etc/apt/sources.list.d/*.list 2>/dev/null) \
+    && echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99archive
+
 ENV LIBCEC_VERSION=6.0.2 P8_PLATFORM_VERSION=2.1.0.1
 
 # ADD https://github.com/Pulse-Eight/libcec/archive/libcec-${LIBCEC_VERSION}.tar.gz https://github.com/Pulse-Eight/platform/archive/p8-platform-${P8_PLATFORM_VERSION}.tar.gz /root/
@@ -67,6 +75,14 @@ RUN cd /app \
 
 
 FROM balenalib/armv7hf-debian-python:3.6-bullseye-run
+
+# Debian bullseye has moved to archive.debian.org
+RUN sed -i -e 's|http://deb.debian.org/debian-security|http://archive.debian.org/debian-security|g' \
+        -e 's|http://security.debian.org/debian-security|http://archive.debian.org/debian-security|g' \
+        -e 's|http://deb.debian.org/debian|http://archive.debian.org/debian|g' \
+        -e '/bullseye-updates/d' \
+        /etc/apt/sources.list $(ls /etc/apt/sources.list.d/*.list 2>/dev/null) \
+    && echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99archive
 
 RUN apt-get -y update \
     && apt-get -y install bash libxrandr2 liblircclient-dev \
