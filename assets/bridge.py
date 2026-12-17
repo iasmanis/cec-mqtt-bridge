@@ -27,7 +27,7 @@ config = {
 }
 
 
-def mqtt_on_connect(client, userdata, rc):
+def mqtt_on_connect(client, userdata, flags, rc):
     """@type client: paho.mqtt.client """
 
     print("MQTT: connection returned result: "+str(rc))
@@ -108,11 +108,21 @@ def cec_command_callback(cmd):
     m = re.search('>> ([0-9a-f])[0-9a-f]:36', cmd)
     if m:
         handle_power_report(int(m.group(1), 16), 'off')
+        if int(m.group(1), 16) == 0:
+            handle_tv_power(False)
 
     # TV (0) -> Broadcast (F): report physical address (84)
     m = re.search('>> ([0-9a-f])[0-9a-f]:84', cmd)
     if m:
         handle_power_report(int(m.group(1), 16), 'on')
+        if int(m.group(1), 16) == 0:
+            handle_tv_power(True)
+
+    # TV (0) -> us: report power status (90)
+    m = re.search('>> 0[0-9a-f]:90:0([0-3])', cmd)
+    if m:
+        # 00 = on, 02 = standby -> on, 01 = standby, 03 = on -> standby
+        handle_tv_power(m.group(1) in ('0', '2'))
 
     return 0
 
@@ -155,6 +165,20 @@ def cec_send(cmd, id=None):
             '5%s:%s' % (hex(id)[2:], cmd)))
 
 
+def cec_announce_system_audio():
+    """Tell the TV that the audio system is present and System Audio is on.
+
+    Must not be called from a libcec callback, use announce_request instead.
+    """
+    global last_announce
+    last_announce = time.time()
+    print("CEC: announcing system audio mode on")
+    # Set System Audio Mode = On (broadcast)
+    cec_send("5F:72:01")
+    # System Audio Mode Status = On (to TV)
+    cec_send("50:7E:01")
+
+
 def translate_key(key):
     localKey = None
 
@@ -185,6 +209,14 @@ def handle_power_report(device_id, power):
     mqtt_send(config['mqtt']['prefix'] + '/cec/' + str(device_id), power, True)
 
 
+def handle_tv_power(on):
+    global tv_power_on
+    if on and not tv_power_on:
+        # TV came out of standby: re-announce the sound system
+        announce_request.set()
+    tv_power_on = on
+
+
 def handle_key_release(key):
     remoteKey = translate_key(key)
 
@@ -205,8 +237,22 @@ def cec_refresh():
 
 
 def cleanup():
-    mqtt_client.loop_stop()
-    mqtt_client.disconnect()
+    if mqtt_client is not None:
+        mqtt_client.loop_stop()
+        mqtt_client.disconnect()
+    if cec_client is not None:
+        cec_client.Close()
+
+
+# Minimum seconds between system audio announcements
+ANNOUNCE_MIN_INTERVAL = 5
+# Set from libcec callbacks, handled in the main loop
+announce_request = threading.Event()
+last_announce = 0
+# Last known TV power state, None = unknown
+tv_power_on = None
+mqtt_client = None
+cec_client = None
 
 
 class GracefulKiller:
@@ -262,11 +308,7 @@ try:
             cec_client = cec.ICECAdapter.Create(cec_config)
             if not cec_client.Open(config['cec']['port']):
                 raise Exception("Could not connect to cec adapter")
-            # TODO: Fix these in libcec
-            # Set system audio status = On
-            # cec_send("50:72:01:00")
-            # System audio mode status = On
-            cec_send("50:7E:01:00")
+            cec_announce_system_audio()
         except Exception as e:
             print("ERROR: Could not initialise CEC:", str(e))
             exit(1)
@@ -282,19 +324,30 @@ try:
         mqtt_client.username_pw_set(
             config['mqtt']['user'], password=config['mqtt']['password'])
 
-    mqtt_client.connect(config['mqtt']['broker'],
-                        int(config['mqtt']['port']), 60)
+    # Connect in the background and keep retrying: an MQTT outage must not
+    # take the CEC side (and with it the TV's ARC link) down.
+    mqtt_client.reconnect_delay_set(min_delay=1, max_delay=60)
+    mqtt_client.connect_async(config['mqtt']['broker'],
+                              int(config['mqtt']['port']), 60)
     mqtt_client.loop_start()
 
     print("Starting main loop...")
-    while True:
-        time.sleep(10)
-
-        if killer.kill_now:
-            break
+    announce_pending = False
+    while not killer.kill_now:
+        if announce_request.wait(timeout=1):
+            announce_request.clear()
+            announce_pending = True
+        # Rate limited, but a request is only deferred, never dropped
+        if announce_pending and \
+                time.time() - last_announce >= ANNOUNCE_MIN_INTERVAL:
+            announce_pending = False
+            try:
+                cec_announce_system_audio()
+            except Exception as e:
+                print("ERROR: Could not announce system audio:", str(e))
 
 except KeyboardInterrupt:
-    cleanup()
+    pass
 
-except RuntimeError:
+finally:
     cleanup()
