@@ -47,6 +47,14 @@ def mqtt_on_message(client, userdata, message):
     """@type client: paho.mqtt.client """
 
     try:
+        # Retained messages are replayed by the broker on every (re)connect:
+        # acting on them would e.g. switch the TV off whenever the bridge
+        # restarts. Only act on commands sent while we are connected.
+        if message.retain:
+            print("MQTT: ignoring retained command: %s (%s)" %
+                  (message.topic, message.payload))
+            return
+
         # Decode topic
         cmd = message.topic.replace(config['mqtt']['prefix'], '').strip('/')
         print("MQTT: command received: %s (%s)" % (cmd, message.payload))
