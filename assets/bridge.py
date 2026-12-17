@@ -34,6 +34,10 @@ def mqtt_on_connect(client, userdata, flags, reason_code, properties):
 
     print("MQTT: connection returned result: " + str(reason_code))
 
+    # State published while disconnected is lost (QoS 0): re-publish it
+    if tv_power_on is not None:
+        handle_power_report(0, 'on' if tv_power_on else 'off')
+
     # Subscribe to CEC commands
     if int(config['cec']['enabled']) == 1:
         client.subscribe([
@@ -141,18 +145,22 @@ def cec_command_callback(cmd):
     # TV (0) -> Broadcast (F): standby (36)
     m = re.search('>> ([0-9a-f])[0-9a-f]:36', cmd)
     if m:
-        handle_power_report(int(m.group(1), 16), 'off')
         if int(m.group(1), 16) == 0:
-            handle_tv_power(False)
+            handle_tv_power(False, force_publish=True)
+        else:
+            handle_power_report(int(m.group(1), 16), 'off')
 
     # TV (0) -> Broadcast (F): report physical address (84)
     m = re.search('>> ([0-9a-f])[0-9a-f]:84', cmd)
     if m:
-        handle_power_report(int(m.group(1), 16), 'on')
         if int(m.group(1), 16) == 0:
-            handle_tv_power(True)
+            handle_tv_power(True, force_publish=True)
+        else:
+            handle_power_report(int(m.group(1), 16), 'on')
 
-    # TV (0) -> us: report power status (90)
+    # TV (0) -> us: report power status (90), reply to our periodic poll.
+    # Catches power changes whose broadcast we missed (e.g. while the bridge
+    # was restarting, or a TV that goes to standby without broadcasting 36)
     m = re.search('>> 0[0-9a-f]:90:0([0-3])', cmd)
     if m:
         # 00 = on, 02 = standby -> on, 01 = standby, 03 = on -> standby
@@ -245,12 +253,16 @@ def handle_power_report(device_id, power):
     mqtt_send(config['mqtt']['prefix'] + '/cec/' + str(device_id), power, True)
 
 
-def handle_tv_power(on):
+def handle_tv_power(on, force_publish=False):
+    """Track TV power state; publish it when it changes (or when forced)."""
     global tv_power_on
+    changed = on != tv_power_on
     if on and not tv_power_on:
         # TV came out of standby: re-announce the sound system
         announce_request.set()
     tv_power_on = on
+    if changed or force_publish:
+        handle_power_report(0, 'on' if on else 'off')
 
 
 def handle_key_release(key):
@@ -282,6 +294,8 @@ def cleanup():
 
 # Minimum seconds between system audio announcements
 ANNOUNCE_MIN_INTERVAL = 5
+# Seconds between TV power status polls
+TV_POLL_INTERVAL = 30
 # Set from libcec callbacks, handled in the main loop
 announce_request = threading.Event()
 last_announce = 0
@@ -370,7 +384,16 @@ try:
 
     print("Starting main loop...")
     announce_pending = False
+    last_tv_poll = time.time()
     while not killer.kill_now:
+        if time.time() - last_tv_poll >= TV_POLL_INTERVAL:
+            last_tv_poll = time.time()
+            try:
+                # Give Device Power Status -> TV replies with 90
+                cec_send('8F', id=0)
+            except Exception as e:
+                print("ERROR: Could not poll TV power status:", str(e))
+
         if announce_request.wait(timeout=1):
             announce_request.clear()
             announce_pending = True
