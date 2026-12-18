@@ -79,8 +79,10 @@ A good TV power-on handshake looks like this (05 = TV→us, 50 = us→TV, 5f = o
   main loop sends (rate-limited to 5 s, deferred, never dropped).
 - MQTT connects with `connect_async`, so a broker outage doesn't kill CEC (a restart
   re-registers the sound system and disturbs ARC).
-- **Retained MQTT commands are ignored**: the broker holds a retained
-  `media/cec/0/cmd = off`, which used to power off the TV on every bridge restart.
+- **Retained MQTT commands are ignored**: the broker used to hold a retained
+  `media/cec/0/cmd = off` (from Node-RED's "TV off" node), which powered off the TV on
+  every bridge restart. That node now publishes with retain off, and the retained
+  message was cleared (Dec 2026); the guard stays as a safety net.
 - **`media/cec/0` is published only on real changes.** The Node-RED flow toggles the amp
   (IR, idx 317) on *every* message on that topic, whatever the payload. The bridge
   subscribes to its own retained `media/cec/0` to learn what the broker holds, and
