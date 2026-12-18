@@ -115,8 +115,12 @@ compile works on macOS with the p8-platform headers
   `json.htm?type=command&param=getlightlog&idx=185`.
 - Node-RED tab "TV control" (`609124bf.642aec`): `media/cec/0` goes through a filter node
   "TV state changed" (`rbe`, mode `rbei` = block unless the value changes, ignore the
-  initial value) before "Amp Power Toggle" and "Is TV On". This stops retained replays on
-  Node-RED reconnect/redeploy from toggling the amp or firing the Pushover alert.
+  initial value) before "Amp Power Toggle", "Is TV On" and "Is TV Off". This stops
+  retained replays on Node-RED reconnect/redeploy from toggling the amp or firing the
+  Pushover alert. "Is TV Off" sets idx 185 Off, so Domoticz follows a remote power-off.
+  "Remember TV state" stores the unfiltered state in flow context `tv_state`. The
+  domoticz/out idx 185 Off → `media/cec/0/cmd off` path goes through "TV not known off"
+  (`tv_state != off`), so the sync's own Off doesn't echo back to the TV.
   The admin API needs no auth inside the container:
   `docker exec <nodered> curl -s http://127.0.0.1:1880/flow/609124bf.642aec`
   (GET, then PUT the edited tab). Back up `/data/flows.json` first.
