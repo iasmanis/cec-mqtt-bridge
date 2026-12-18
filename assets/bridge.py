@@ -25,32 +25,51 @@ config = {
         'enabled': 0,
         'port': 'RPI',
         'devices': '0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15',
+        # 1 = log libcec debug messages and every power poll
+        'debug': 0,
     }
 }
+
+# Config keys whose values must not be logged
+SECRET_KEYS = ('user', 'password')
 
 
 def mqtt_on_connect(client, userdata, flags, reason_code, properties):
     """@type client: paho.mqtt.client """
 
+    global mqtt_connected_at, published_tv_power
     print("MQTT: connection returned result: " + str(reason_code))
 
-    # State published while disconnected is lost (QoS 0): re-publish it
-    if tv_power_on is not None:
-        handle_power_report(0, 'on' if tv_power_on else 'off')
-
-    # Subscribe to CEC commands
+    # Subscribe to CEC commands, and to our own TV state topic: the broker
+    # sends its retained value, so we know what consumers last saw and only
+    # publish real changes (each message toggles the amp in Node-RED)
+    published_tv_power = None
+    mqtt_connected_at = time.time()
     if int(config['cec']['enabled']) == 1:
         client.subscribe([
             (config['mqtt']['prefix'] + '/cec/cmd', 0),
             (config['mqtt']['prefix'] + '/cec/+/cmd', 0),
-            (config['mqtt']['prefix'] + '/cec/tx', 0)
+            (config['mqtt']['prefix'] + '/cec/tx', 0),
+            (tv_state_topic(), 0)
         ])
+
+
+def mqtt_on_disconnect(client, userdata, flags, reason_code, properties):
+    global mqtt_connected_at
+    mqtt_connected_at = None
+    print("MQTT: disconnected: " + str(reason_code))
 
 
 def mqtt_on_message(client, userdata, message):
     """@type client: paho.mqtt.client """
 
     try:
+        if message.topic == tv_state_topic():
+            # Our own TV state, retained by the broker (or echoed back)
+            global published_tv_power
+            published_tv_power = message.payload.decode()
+            return
+
         # Retained messages are replayed by the broker on every (re)connect:
         # acting on them would e.g. switch the TV off whenever the bridge
         # restarts. Only act on commands sent while we are connected.
@@ -78,19 +97,24 @@ def mqtt_on_message(client, userdata, message):
 
                 action = message.payload.decode()
 
+                # The TV (0) reports its own power state (36 / 84 / poll):
+                # publishing here too would announce it twice, or wrongly
+                # if the TV ignores the command
                 if action == 'on':
                     # Not supported on my TV
                     id = int(split[1])
                     cec_send('44:6D', id=id)
-                    mqtt_send(config['mqtt']['prefix'] +
-                              '/cec/' + str(id), 'on', True)
+                    if id != 0:
+                        mqtt_send(config['mqtt']['prefix'] +
+                                  '/cec/' + str(id), 'on', True)
                     return
 
                 if action == 'off':
                     id = int(split[1])
                     cec_send('44:6C', id=id)
-                    mqtt_send(config['mqtt']['prefix'] +
-                              '/cec/' + str(id), 'off', True)
+                    if id != 0:
+                        mqtt_send(config['mqtt']['prefix'] +
+                                  '/cec/' + str(id), 'off', True)
                     return
 
                 raise Exception("Unknown command (%s)" % action)
@@ -104,8 +128,9 @@ def mqtt_send(topic, value, retain=False):
     if mqtt_client is None:
         # CEC reports arrive while the adapter is opened, before MQTT is set up
         print("MQTT: not set up yet, dropping %s = %s" % (topic, value))
-        return
-    mqtt_client.publish(topic, value, retain=retain)
+        return False
+    return mqtt_client.publish(topic, value, retain=retain).rc == \
+        mqtt.MQTT_ERR_SUCCESS
 
 
 def cec_callback(func):
@@ -139,14 +164,16 @@ def cec_on_keypress(key, duration):
 
 @cec_callback
 def cec_command_callback(cmd):
-    print("CEC_RX: " + str(cmd))
+    # Power status replies to our 30 s poll would flood the log
+    if debug_enabled() or not re.search('>> 0[0-9a-f]:90:', cmd):
+        print("CEC_RX: " + str(cmd))
 
     # Report Power Status
     # TV (0) -> Broadcast (F): standby (36)
     m = re.search('>> ([0-9a-f])[0-9a-f]:36', cmd)
     if m:
         if int(m.group(1), 16) == 0:
-            handle_tv_power(False, force_publish=True)
+            handle_tv_power(False, 'standby broadcast (36)')
         else:
             handle_power_report(int(m.group(1), 16), 'off')
 
@@ -154,7 +181,7 @@ def cec_command_callback(cmd):
     m = re.search('>> ([0-9a-f])[0-9a-f]:84', cmd)
     if m:
         if int(m.group(1), 16) == 0:
-            handle_tv_power(True, force_publish=True)
+            handle_tv_power(True, 'physical address broadcast (84)')
         else:
             handle_power_report(int(m.group(1), 16), 'on')
 
@@ -164,7 +191,8 @@ def cec_command_callback(cmd):
     m = re.search('>> 0[0-9a-f]:90:0([0-3])', cmd)
     if m:
         # 00 = on, 02 = standby -> on, 01 = standby, 03 = on -> standby
-        handle_tv_power(m.group(1) in ('0', '2'))
+        handle_tv_power(m.group(1) in ('0', '2'),
+                        'power status reply (90:0%s)' % m.group(1))
 
     return 0
 
@@ -185,7 +213,7 @@ def cec_on_message(level, time, message):
     if level == cec.CEC_LOG_NOTICE:
         print("CEC_LOG_NOTICE: %s" % message)
 
-    if level == cec.CEC_LOG_DEBUG:
+    if level == cec.CEC_LOG_DEBUG and debug_enabled():
         print("CEC_LOG_DEBUG: %s" % message)
 
     if level == cec.CEC_LOG_TRAFFIC:
@@ -195,7 +223,7 @@ def cec_on_message(level, time, message):
         #   print("CEC RX: %s" % m.group(1))
 
         m = re.search('<< ([0-9a-f:]+)', message)
-        if m:
+        if m and (debug_enabled() or m.group(1) != '50:8f'):
             print("CEC_TX: %s" % m.group(1))
 
     return 0
@@ -253,16 +281,43 @@ def handle_power_report(device_id, power):
     mqtt_send(config['mqtt']['prefix'] + '/cec/' + str(device_id), power, True)
 
 
-def handle_tv_power(on, force_publish=False):
-    """Track TV power state; publish it when it changes (or when forced)."""
+def debug_enabled():
+    return int(config['cec']['debug']) == 1
+
+
+def tv_state_topic():
+    return config['mqtt']['prefix'] + '/cec/0'
+
+
+def handle_tv_power(on, source):
+    """Track TV power state. Publishing happens in publish_tv_power()."""
     global tv_power_on
-    changed = on != tv_power_on
+    if on != tv_power_on:
+        print("CEC: TV power %s -> %s, from %s" % (
+            {None: 'unknown', True: 'on', False: 'off'}[tv_power_on],
+            'on' if on else 'off', source))
     if on and not tv_power_on:
         # TV came out of standby: re-announce the sound system
         announce_request.set()
     tv_power_on = on
-    if changed or force_publish:
-        handle_power_report(0, 'on' if on else 'off')
+
+
+def publish_tv_power():
+    """Publish the TV power state if it differs from what the broker has.
+
+    Called from the main loop. Waits a moment after connecting, so the
+    broker's retained value has arrived and a restart publishes nothing.
+    """
+    global published_tv_power
+    if tv_power_on is None or mqtt_connected_at is None or \
+            time.time() - mqtt_connected_at < MQTT_SETTLE_TIME:
+        return
+    state = 'on' if tv_power_on else 'off'
+    if state == published_tv_power:
+        return
+    print("MQTT: Sending power state of 0 " + state + " to MQTT")
+    if mqtt_send(tv_state_topic(), state, True):
+        published_tv_power = state
 
 
 def handle_key_release(key):
@@ -296,11 +351,17 @@ def cleanup():
 ANNOUNCE_MIN_INTERVAL = 5
 # Seconds between TV power status polls
 TV_POLL_INTERVAL = 30
+# Seconds to wait after connecting for the broker's retained TV state
+MQTT_SETTLE_TIME = 2
 # Set from libcec callbacks, handled in the main loop
 announce_request = threading.Event()
 last_announce = 0
 # Last known TV power state, None = unknown
 tv_power_on = None
+# TV state the broker holds (retained), None = unknown
+published_tv_power = None
+# When MQTT last connected, None = disconnected
+mqtt_connected_at = None
 mqtt_client = None
 cec_client = None
 
@@ -325,8 +386,10 @@ try:
             for key, value in config[section].items():
                 env = os.getenv(section.upper() + '_' + key.upper())
                 if env:
-                    print("DEBUG: Loaded " + section + '/' +
-                          key + ' = ' + str(type(value)(env)))
+                    shown = '***' if key in SECRET_KEYS else \
+                        str(type(value)(env))
+                    print("DEBUG: Loaded " + section + '/' + key + ' = ' +
+                          shown)
                     config[section][key] = type(value)(env)
 
         # Do some checks
@@ -370,6 +433,7 @@ try:
 
     mqtt_client.on_connect = mqtt_on_connect
     mqtt_client.on_message = mqtt_on_message
+    mqtt_client.on_disconnect = mqtt_on_disconnect
 
     if config['mqtt']['user']:
         mqtt_client.username_pw_set(
@@ -393,6 +457,8 @@ try:
                 cec_send('8F', id=0)
             except Exception as e:
                 print("ERROR: Could not poll TV power status:", str(e))
+
+        publish_tv_power()
 
         if announce_request.wait(timeout=1):
             announce_request.clear()

@@ -81,8 +81,17 @@ A good TV power-on handshake looks like this (05 = TV→us, 50 = us→TV, 5f = o
   re-registers the sound system and disturbs ARC).
 - **Retained MQTT commands are ignored**: the broker holds a retained
   `media/cec/0/cmd = off`, which used to power off the TV on every bridge restart.
-- The TV power state is re-published on every MQTT (re)connect (QoS 0 is lost while
-  disconnected).
+- **`media/cec/0` is published only on real changes.** The Node-RED flow toggles the amp
+  (IR, idx 317) on *every* message on that topic, whatever the payload. The bridge
+  subscribes to its own retained `media/cec/0` to learn what the broker holds, and
+  `publish_tv_power()` (main loop, 2 s after connect) publishes only when the TV state
+  differs. A restart or reconnect publishes nothing unless the state changed meanwhile.
+  `cec/0/cmd on|off` no longer publishes the state itself: the TV's reply does.
+- The TV state machine is `handle_tv_power(on, source)`. It logs each transition with its
+  source (36 / 84 / poll reply), which is the evidence needed for spurious "TV on" events.
+- Logging: libcec debug output, the `50:8f` polls and the `05:90` replies are hidden
+  unless `CEC_DEBUG=1`, so the ~1000-line balena log buffer covers days, not minutes.
+  MQTT user/password are masked.
 - paho-mqtt 2.x (Debian package) with `CallbackAPIVersion.VERSION2`; `on_connect` takes 5
   args.
 
@@ -93,6 +102,18 @@ whose `Open()` replays `>> xx:yy` strings into the command callback) and run `br
 with `PYTHONPATH` pointing at the stub and `CEC_ENABLED=1`. For libcec, a syntax-only
 compile works on macOS with the p8-platform headers
 (`clang++ -std=c++11 -fsyntax-only -I include -I src/libcec -I <p8>/...`).
+
+## Home automation side (frija, docker swarm)
+
+- Services `domo` (Domoticz), `nodered`, `mqtt` (mosquitto, logs errors only).
+  Inspect them with `ssh root@frija 'docker service logs domo'` (local time EET).
+- Domoticz idx 185 "TV kontrole" is set On by Node-RED for each `media/cec/0 = on`. A
+  Lua notify script sends a Pushover "TV turned on while parents are away". Only
+  users/scripts set it Off, so a redundant On still fires the script. Switch history:
+  `json.htm?type=command&param=getlightlog&idx=185`.
+- Open question (Dec 2026): ~60 s "TV on" blips (00:09, 10:51) that look like Philips
+  background wakes. Check whether the ARC handshake (`05:c3`, `05:70`) follows the `84`.
+  If a background wake skips it, report `on` only once the handshake starts.
 
 ## Known leftovers / ideas
 
