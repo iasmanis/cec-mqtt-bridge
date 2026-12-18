@@ -111,6 +111,13 @@ compile works on macOS with the p8-platform headers
   Lua notify script sends a Pushover "TV turned on while parents are away". Only
   users/scripts set it Off, so a redundant On still fires the script. Switch history:
   `json.htm?type=command&param=getlightlog&idx=185`.
+- Node-RED tab "TV control" (`609124bf.642aec`): `media/cec/0` goes through a filter node
+  "TV state changed" (`rbe`, mode `rbei` = block unless the value changes, ignore the
+  initial value) before "Amp Power Toggle" and "Is TV On". This stops retained replays on
+  Node-RED reconnect/redeploy from toggling the amp or firing the Pushover alert.
+  The admin API needs no auth inside the container:
+  `docker exec <nodered> curl -s http://127.0.0.1:1880/flow/609124bf.642aec`
+  (GET, then PUT the edited tab). Back up `/data/flows.json` first.
 - Open question (Dec 2026): ~60 s "TV on" blips (00:09, 10:51) that look like Philips
   background wakes. Check whether the ARC handshake (`05:c3`, `05:70`) follows the `84`.
   If a background wake skips it, report `on` only once the handshake starts.
