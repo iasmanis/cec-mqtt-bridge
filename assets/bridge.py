@@ -117,6 +117,10 @@ def mqtt_on_message(client, userdata, message):
                                   '/cec/' + str(id), 'off', True)
                     return
 
+                if action == '':
+                    # Empty payload = someone clearing a retained message
+                    return
+
                 raise Exception("Unknown command (%s)" % action)
 
     except Exception as e:
@@ -190,9 +194,7 @@ def cec_command_callback(cmd):
     # was restarting, or a TV that goes to standby without broadcasting 36)
     m = re.search('>> 0[0-9a-f]:90:0([0-3])', cmd)
     if m:
-        # 00 = on, 02 = standby -> on, 01 = standby, 03 = on -> standby
-        handle_tv_power(m.group(1) in ('0', '2'),
-                        'power status reply (90:0%s)' % m.group(1))
+        handle_tv_power_reply(m.group(1))
 
     return 0
 
@@ -302,6 +304,24 @@ def handle_tv_power(on, source):
     tv_power_on = on
 
 
+def handle_tv_power_reply(status):
+    """Handle a 90 reply: 00 = on, 01 = standby, 02 = standby -> on,
+    03 = on -> standby.
+
+    02 alone is not trusted: the Philips TV reports it for ~60-90 s during
+    background wakes (no 84, no ARC handshake) and then goes back to 01.
+    A real power-on follows up with 84 and/or 00.
+    """
+    global last_power_reply
+    if status != last_power_reply:
+        print("CEC: TV power status reply 90:0%s (was %s)" % (
+            status, '90:0' + last_power_reply if last_power_reply else 'unknown'))
+        last_power_reply = status
+    if status == '2':
+        return
+    handle_tv_power(status == '0', 'power status reply (90:0%s)' % status)
+
+
 def publish_tv_power():
     """Publish the TV power state if it differs from what the broker has.
 
@@ -349,8 +369,11 @@ def cleanup():
 
 # Minimum seconds between system audio announcements
 ANNOUNCE_MIN_INTERVAL = 5
-# Seconds between TV power status polls
+# Seconds between TV power status polls while the TV is on / not on.
+# Polled faster while not on: a real power-on is often only visible in the
+# poll reply (84 can come ~45 s after the TV starts).
 TV_POLL_INTERVAL = 30
+TV_POLL_INTERVAL_NOT_ON = 5
 # Seconds to wait after connecting for the broker's retained TV state
 MQTT_SETTLE_TIME = 2
 # Set from libcec callbacks, handled in the main loop
@@ -358,6 +381,8 @@ announce_request = threading.Event()
 last_announce = 0
 # Last known TV power state, None = unknown
 tv_power_on = None
+# Last 90 reply status digit ('0'..'3'), None = none yet
+last_power_reply = None
 # TV state the broker holds (retained), None = unknown
 published_tv_power = None
 # When MQTT last connected, None = disconnected
@@ -450,7 +475,9 @@ try:
     announce_pending = False
     last_tv_poll = time.time()
     while not killer.kill_now:
-        if time.time() - last_tv_poll >= TV_POLL_INTERVAL:
+        poll_interval = TV_POLL_INTERVAL if tv_power_on else \
+            TV_POLL_INTERVAL_NOT_ON
+        if time.time() - last_tv_poll >= poll_interval:
             last_tv_poll = time.time()
             try:
                 # Give Device Power Status -> TV replies with 90

@@ -68,8 +68,14 @@ A good TV power-on handshake looks like this (05 = TV→us, 50 = us→TV, 5f = o
 - With the old fork, the TV's `05:70` got no reply. The TV retried it twice, 5 s apart, and
   then gave up on the sound system. That was the "sometimes fails to connect" bug.
 - The TV doesn't always get its standby broadcast through to us (e.g. while the bridge is
-  restarting). So the bridge also polls `50:8f` every 30 s and publishes changes from the
-  `05:90:0x` reply (00/02 = on, 01/03 = standby).
+  restarting). So the bridge also polls `50:8f` (every 30 s while on, 5 s otherwise) and
+  publishes changes from the `05:90:0x` reply (00 = on, 01/03 = standby).
+- **`90:02` (standby → on) alone is not a power-on.** Background wakes (Dec 2026: 02:28,
+  13:15, 15:43 local) reply `90:02` for 60–90 s with no `84` and no ARC handshake, then
+  `90:01`. That was the "bogus TV on". A real power-on also replies `90:02` first, but
+  then sends `84` (can be ~45 s later) and/or `90:00`; only those count as on. Each
+  change in the raw 90 reply is logged, so check whether a background wake ever reports
+  `90:00`.
 - Do not announce on every `90:00` reply (libcec and the bridge poll regularly). Announce
   only on a standby→on transition (`handle_tv_power`).
 
@@ -124,9 +130,7 @@ compile works on macOS with the p8-platform headers
   The admin API needs no auth inside the container:
   `docker exec <nodered> curl -s http://127.0.0.1:1880/flow/609124bf.642aec`
   (GET, then PUT the edited tab). Back up `/data/flows.json` first.
-- Open question (Dec 2026): ~60 s "TV on" blips (00:09, 10:51) that look like Philips
-  background wakes. Check whether the ARC handshake (`05:c3`, `05:70`) follows the `84`.
-  If a background wake skips it, report `on` only once the handshake starts.
+- The ~60 s "TV on" blips were Philips background wakes seen only as `90:02` (see above).
 
 ## Known leftovers / ideas
 
